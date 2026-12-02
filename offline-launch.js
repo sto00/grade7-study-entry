@@ -5,7 +5,7 @@
     const tag=document.createElement('script');tag.src=new URL('offline-store.js',base);tag.onload=()=>resolve(self.StudyLocal);tag.onerror=reject;document.head.append(tag);
   });
   const hash=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');
-  const forget=async()=>{if(self.indexedDB)await (await local()).write([['active',undefined]]);};
+  const forget=async()=>{if(self.indexedDB)await (await local()).write([['active',undefined],['unlink-generation',crypto.randomUUID()]]);};
   async function resolveServer(){
       const [primary,standby]=await Promise.all(['primary','standby'].map(role=>StudyRoute.resolve(role).catch(()=>null)));
       const role=localStorage.getItem('grade7-last-server-role');
@@ -21,7 +21,7 @@
     if(identity.signedIn!==true||typeof identity.userId!=='string'||!identity.userId)throw Error('계정 확인 응답이 올바르지 않습니다.');
     return identity.userId;
   }
-  async function setup(token,previousToken,store,status,detail){
+  async function setup(token,previousToken,store,status,detail,generation){
     const registration=await navigator.serviceWorker.register(new URL('offline-worker.js',base),{scope:base,updateViaCache:'none'});
     await navigator.serviceWorker.ready;
     if(!registration.active)throw Error('Safari에서 이 페이지를 다시 열어 주세요.');
@@ -65,11 +65,13 @@
     const identity=await readJson('/api/portable/session',headers);
     if(identity.signedIn!==true||typeof identity.userId!=='string'||!identity.userId)throw Error('기존 학습 기록을 확인할 수 없습니다.');
     headers['X-Study-User-ID']=encodeURIComponent(identity.userId);
-    const events=[];let cursor=0;
+    const events=[];let cursor=0,cursorStamp;
     for(;;){
-      const page=await readJson('/api/portable/sync?after='+cursor,headers);
+      const proof=cursorStamp?'&stamp='+cursorStamp:'';
+      const page=await readJson('/api/portable/sync?after='+cursor+proof,headers);
       if(page.userId!==identity.userId||!Array.isArray(page.events)||!Number.isSafeInteger(page.cursor)||page.cursor<cursor||page.hasMore&&page.cursor===cursor)throw Error('기존 기록 다운로드를 끝내지 못했습니다.');
-      events.push(...page.events);cursor=page.cursor;if(!page.hasMore)break;
+      if(page.cursorStamp && !/^[a-f0-9]{64}$/.test(page.cursorStamp))throw Error('기존 기록의 위치를 확인하지 못했습니다.');
+      events.push(...page.events);cursor=page.cursor;cursorStamp=page.cursorStamp;if(!page.hasMore)break;
     }
     const aliases=new Set(active?.owner===identity.userId?active.aliases||[]:[]);
     if(active?.owner===identity.userId)aliases.add(await store.tokenFingerprint(active.token));
@@ -80,7 +82,7 @@
     const current=localStorage.getItem('grade7-device-connection');
     if(current&&current!==previousToken&&current!==token)throw Error('저장 중에 연결 기기가 바뀌었습니다. 고정 주소에서 현재 계정을 확인해 주세요.');
     const previous=active?.cache!==name?active?.cache:active?.previous;
-    await store.write([['active',{cache:name,previous,fileCount:m.files.length,owner:identity.userId,token,aliases:[...aliases],role:target.role}],['role:'+identity.userId,target.role],['snapshot:'+identity.userId,{events,cursor,replica:target.origin}]]);
+    await store.write([['active',{cache:name,previous,fileCount:m.files.length,owner:identity.userId,token,aliases:[...aliases],role:target.role}],['role:'+identity.userId,target.role],['snapshot:'+identity.userId,{events,cursor,cursorStamp,replica:target.origin}]],{key:'unlink-generation',value:generation});
     localStorage.setItem('grade7-device-connection',token);
     // Only an installed, fully verified bundle becomes active. Keep the last
     // version so an older open quiz can still finish fetching its hashed parts.
@@ -109,13 +111,19 @@
       }else{
         if(!/^[A-Za-z0-9_-]{43}$/.test(token||''))throw Error('기존 학습 기록을 여는 기기의 설정에서 오프라인 서재를 준비해 주세요.');
         button.hidden=true;status.textContent='이 기기의 학습서재를 준비하고 있습니다.';
-        const prepare=()=>setup(token,previousToken,store,status,detail);
+        const generation=await store.get('unlink-generation');
+        const prepare=()=>setup(token,previousToken,store,status,detail,generation);
         if(navigator.locks)await navigator.locks.request('grade7-prepare-private-library',prepare);
         else await prepare();
       }
       location.replace(new URL('offline/#study',base));return true;
     }catch(e){
       if(!requested)return false;
+      if(e?.name==='StudySetupCancelled'){
+        status.textContent='자동 연결을 해제하여 오프라인 서재 저장을 중단했습니다.';
+        detail.textContent='다시 저장하려면 연결하려는 기기의 학습서재 설정을 열어 주세요.';
+        button.hidden=true;return true;
+      }
       button.hidden=false;status.textContent='이 기기에 자료를 모두 저장하지 못했습니다.';
       detail.textContent=(e?.message||'저장 공간과 인터넷 연결을 확인해 주세요.')+' 받은 파일은 다음 시도에서 이어서 사용합니다.';
       button.textContent='다시 저장';button.onclick=()=>void start({token,previousToken,setup:true});

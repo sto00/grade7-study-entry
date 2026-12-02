@@ -14,10 +14,27 @@ self.addEventListener('install',e=>e.waitUntil((async()=>{
 })()));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 const json=(code,data)=>new Response(JSON.stringify(data),{status:code,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
-async function remote(config,req,url){
-  if(url.pathname==='/api/session')return json(200,{signedIn:true,userId:config.owner,authMode:'device',syncAvailable:true});
+// Older saved bundles request /api/session without an owner header. Bind that
+// request to the document's navigation, even across service worker restarts.
+const tabOwners='offline-document-owners';
+async function rememberDocument(clientId,owner){
+  if(!clientId)return;
+  const live=new Set((await self.clients.matchAll({type:'window',includeUncontrolled:true})).map(c=>c.id));
+  const now=Date.now();
+  await StudyLocal.update(tabOwners,previous=>{
+    const kept=Object.fromEntries(Object.entries(previous||{}).filter(([id,v])=>live.has(id)||v.opened>now-300000));
+    kept[clientId]={owner,opened:now};return kept;
+  });
+}
+async function remote(config,req,url,clientId){
+  const expected=req.headers.get('X-Study-User-ID');
+  if(expected!==null && expected!==encodeURIComponent(config.owner))return json(409,{error:'현재 학습 기록의 소유자를 확인해 주세요.'});
+  if(url.pathname==='/api/session'){
+    if(expected===null && (await get(tabOwners))?.[clientId]?.owner!==config.owner)return json(409,{error:'사용하던 책갈피를 다시 열어 학습 계정을 확인해 주세요.'});
+    return json(200,{signedIn:true,userId:config.owner,authMode:'device',syncAvailable:true});
+  }
   if(url.pathname!=='/api/sync'||!['GET','POST'].includes(req.method))return json(503,{error:'기기에 저장한 서재에서는 학습 기록만 동기화할 수 있습니다.'});
-  if(req.headers.get('X-Study-User-ID')!==encodeURIComponent(config.owner))return json(409,{error:'현재 학습 기록의 소유자를 확인해 주세요.'});
+  if(expected===null)return json(409,{error:'현재 학습 기록의 소유자를 확인해 주세요.'});
   if(!self.navigator.onLine)return json(503,{error:'이 기기에 저장했습니다.'});
   try{
     const resolve=role=>StudyRoute.resolve(role).catch(()=>null);
@@ -58,7 +75,7 @@ async function serve(e){
   if(!config)return req.mode==='navigate'?Response.redirect(base,302):json(503,{error:'이 기기의 서재를 먼저 준비해 주세요.'});
   if(url.pathname.startsWith('/api/')){
     const role=await get('role:'+config.owner);
-    return remote({...config,role:role||config.role},req,url);
+    return remote({...config,role:role||config.role},req,url,e.clientId);
   }
   let path=url.pathname.startsWith(offline)?url.pathname.slice(offline.length):url.pathname.slice(1);
   if(!path)path='index.html';
@@ -67,6 +84,7 @@ async function serve(e){
   if(!response&&config.previous)response=await (await caches.open(config.previous)).match(key);
   if(!response)return new Response('이 파일이 기기에 없습니다. 학습서재 설정에서 자료를 다시 받아 주세요.',{status:404,headers:{'Content-Type':'text/plain;charset=utf-8'}});
   if(path.endsWith('.html')){
+    if(path==='index.html'&&req.mode==='navigate')await rememberDocument(e.resultingClientId,config.owner);
     let html=await response.text();
     html=html.replace(/\b(src|href)="\/(?!\/)/gi,(_,attr)=>attr+'="'+offline);
     if(path==='index.html')html=html.replace('<head>','<head><script src="'+new URL('offline-store.js',base).pathname+'"></script>');

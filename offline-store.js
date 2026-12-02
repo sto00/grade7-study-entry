@@ -16,13 +16,18 @@
       req.onerror=()=>reject(req.error);
     });
   }
-  async function write(pairs){
+  async function write(pairs,guard){
     const db=await open;
     return new Promise((resolve,reject)=>{
       const tx=db.transaction('data','readwrite'),store=tx.objectStore('data');
-      for(const [key,value] of pairs)if(value===undefined)store.delete(key);else store.put(value,key);
+      let changed=false;
+      const apply=()=>{for(const [key,value] of pairs)if(value===undefined)store.delete(key);else store.put(value,key);};
+      if(guard){
+        const current=store.get(guard.key);
+        current.onsuccess=()=>{if(current.result!==guard.value){changed=true;tx.abort();}else apply();};
+      }else apply();
       tx.oncomplete=()=>resolve();
-      tx.onabort=tx.onerror=()=>reject(tx.error||Error('아이폰 저장 공간을 확인해 주세요.'));
+      tx.onabort=tx.onerror=()=>reject(changed?Object.assign(Error('저장 중 자동 연결이 해제되었습니다.'),{name:'StudySetupCancelled'}):tx.error||Error('아이폰 저장 공간을 확인해 주세요.'));
     });
   }
   async function update(key,merge){
